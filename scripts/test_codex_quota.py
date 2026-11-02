@@ -108,7 +108,7 @@ class QuotaTests(unittest.TestCase):
             text=True,
         )
         self.assertIn("codex-quota-monitor v0.9.1", result.stdout)
-        self.assertIn("CodexQuotaMenu v0.9.1 (build 22)", result.stdout)
+        self.assertIn("CodexQuotaMenu v0.9.1 (build 23)", result.stdout)
 
     def test_codex_use_help_lists_version_command(self):
         result = subprocess.run(
@@ -133,6 +133,8 @@ class QuotaTests(unittest.TestCase):
         self.assertIn('@"auth.json"', source)
         self.assertIn('CQMSubscriptionExpirationFromAuthFile', source)
         self.assertIn('@"subscriptionRenewalPlan"', source)
+        self.assertIn('NSString *liveQuotaPlan = accountPlan ?: bucketPlan;', source)
+        self.assertIn('account[@"planType"]', source)
         self.assertIn('codexBucket[@"planType"]', source)
         self.assertIn('@"source": @"jwt"', source)
         self.assertNotIn('CODEX_QUOTA_SUBSCRIPTION_EXPIRY_DAY', source)
@@ -180,6 +182,12 @@ int main(void) {
         NSDate *future = CQMEffectiveSubscriptionExpiration(claimed, before, @"pro", &inferred);
         printf("%s|%s|%ld\n", Format(future).UTF8String, inferred ? "yes" : "no",
                (long)CQMSubscriptionRemainingDays(future, before));
+
+        NSDate *monthEnd = Date(@"2027-01-31T01:00:00Z");
+        NSDate *afterFebruary = Date(@"2027-03-01T00:00:00Z");
+        inferred = NO;
+        NSDate *anchored = CQMEffectiveSubscriptionExpiration(monthEnd, afterFebruary, @"plus", &inferred);
+        printf("%s|%s\n", Format(anchored).UTF8String, inferred ? "yes" : "no");
     }
     return 0;
 }
@@ -213,6 +221,7 @@ int main(void) {
                 "2026-11-27 09:17|yes|31",
                 "2026-10-27 09:17|no|0",
                 "2026-10-27 09:17|no|1",
+                "2027-03-31 09:00|yes",
             ],
         )
 

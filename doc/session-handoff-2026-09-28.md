@@ -15,7 +15,7 @@ GitHub：<https://github.com/hsiaowei/codex-quota-monitor>
 - `v0.9.1` 在 `v0.9.0` CLI 路径兼容修复基础上增加订阅有效期卡片和菜单栏双额度显示；订阅日期已改为自动从登录 JWT 的专用 claim 读取，不再手动设置。
 - 本次发布流程会把 `v0.9.1` 提交并推送到 GitHub 的 `origin/main`。
 - 本机 Codex 插件缓存已经重新安装为 `0.9.1+codex.20260928074211`。
-- 原生菜单栏程序当前构建号为 `CodexQuotaMenu v0.9.1 (build 22)`。
+- 原生菜单栏程序当前构建号为 `CodexQuotaMenu v0.9.1 (build 23)`。
 - 当前受限执行环境无法连接 macOS LaunchServices，自动打开应用返回 `kLSServerCommunicationErr`；源码与应用已构建完成，回到普通终端运行 `codex-use restart` 即可启动。
 - 52 项 Python 单元测试全部通过，插件清单校验和 Skill 校验均通过，`git diff --check` 通过。
 - 当前受限执行环境无法连接 macOS LaunchServices，因此无法在本会话内真正打开菜单栏应用。用户需要在普通 macOS 终端执行 `codex-use restart`。
@@ -277,7 +277,7 @@ Skill is valid!
 
 ```text
 codex-quota-monitor v0.9.1
-CodexQuotaMenu v0.9.1 (build 22)
+CodexQuotaMenu v0.9.1 (build 23)
 ```
 
 插件安装或更新后，需要新建 Codex 会话才能加载新 Skill；旧会话不会中途重新载入插件。

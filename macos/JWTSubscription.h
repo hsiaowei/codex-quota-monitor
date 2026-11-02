@@ -85,13 +85,16 @@ static inline NSDate *CQMEffectiveSubscriptionExpiration(NSDate *expiration,
     NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
     calendar.timeZone = NSTimeZone.localTimeZone;
     NSDate *adjusted = expiration;
-    for (NSInteger month = 0; month < 120 && [adjusted compare:now] != NSOrderedDescending; month++) {
+    for (NSInteger month = 1; month <= 120; month++) {
+        // Always add from the original billing timestamp. Chaining month additions
+        // would turn Jan 31 -> Feb 28 -> Mar 28 instead of restoring Mar 31.
         NSDate *next = [calendar dateByAddingUnit:NSCalendarUnitMonth
-                                            value:1
-                                           toDate:adjusted
+                                            value:month
+                                           toDate:expiration
                                           options:0];
-        if (!next || [next compare:adjusted] != NSOrderedDescending) break;
+        if (!next || [next compare:expiration] != NSOrderedDescending) break;
         adjusted = next;
+        if ([adjusted compare:now] == NSOrderedDescending) break;
     }
     if ([adjusted compare:now] == NSOrderedDescending && ![adjusted isEqualToDate:expiration]) {
         if (inferredRenewal) *inferredRenewal = YES;

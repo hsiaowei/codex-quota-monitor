@@ -731,14 +731,22 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     }
     NSArray<NSDictionary *> *buckets = @[codexBucket];
 
-    NSString *plan = account[@"planType"];
-    NSString *liveQuotaPlan = [codexBucket[@"planType"] isKindOfClass:NSString.class]
-        ? codexBucket[@"planType"]
+    NSString *accountPlan = [account[@"planType"] isKindOfClass:NSString.class]
+        ? [account[@"planType"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
         : nil;
+    if (accountPlan.length == 0) accountPlan = nil;
+    NSString *bucketPlan = [codexBucket[@"planType"] isKindOfClass:NSString.class]
+        ? [codexBucket[@"planType"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        : nil;
+    if (bucketPlan.length == 0) bucketPlan = nil;
+    // account/read is the authoritative live subscription state. Some app-server
+    // versions omit planType from the Codex quota bucket even though the account
+    // is still Plus/Pro, so use the bucket only as a fallback.
+    NSString *plan = accountPlan ?: bucketPlan;
+    NSString *liveQuotaPlan = accountPlan ?: bucketPlan;
     NSString *creditsBalance = nil;
     NSMutableArray<NSDictionary *> *windows = [NSMutableArray array];
     for (NSDictionary *bucket in buckets) {
-        if (!plan) plan = bucket[@"planType"];
         NSDictionary *credits = bucket[@"credits"];
         if ([credits isKindOfClass:NSDictionary.class]) creditsBalance = [credits[@"balance"] description];
         for (NSString *key in @[@"primary", @"secondary"]) {

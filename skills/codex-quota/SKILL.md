@@ -122,10 +122,14 @@ command prints both the plugin version and the native menu bar app version/build
   Nov 27 is 31 days and a partial final day is 1 day. Compare the exact
   expiration timestamp first, so a timestamp that has already passed never
   remains active merely because it is still the same local date. If the JWT
-  timestamp is stale but the live official Codex quota bucket still reports the
-  plan as `plus` or `pro`, advance the timestamp by calendar months until it is
-  in the future and explain in the card tooltip that the renewed date is
-  inferred. Never infer renewal for a free, unknown, or unavailable live plan.
+  timestamp is stale but the same successful app-server refresh reports the
+  account plan as `plus` or `pro`, advance the timestamp by calendar months
+  until it is in the future and explain in the card tooltip that the renewed
+  date is inferred. Treat `account.planType` as authoritative and the live Codex
+  quota bucket's `planType` as a fallback. Calculate each inferred month from
+  the original billing timestamp rather than chaining month additions, so a
+  29th/30th/31st billing day does not permanently drift after February. Never
+  infer renewal for a free, unknown, or unavailable live plan.
 - Locate the Codex CLI from `CODEX_QUOTA_CODEX_PATH`, the process `PATH`,
   standalone install locations such as `~/.local/bin`, Homebrew locations, and
   both current and legacy CLI paths embedded in `Codex.app`. A stale legacy
