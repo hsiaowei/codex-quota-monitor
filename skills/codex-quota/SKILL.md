@@ -180,8 +180,11 @@ command prints both the plugin version and the native menu bar app version/build
 - Treat `usedPercent` as authoritative. Remaining percentage is `100-usedPercent`.
 - Treat an official 300-minute window as the `5 小时额度`. Display its used
   and remaining percentages, reset time, and countdown separately from the
-  10,080-minute weekly window. If the API does not return it, display `暂无数据`;
-  never synthesize a five-hour quota. In the macOS popover, use the same visual
+  10,080-minute weekly window. If the API does not return it, display `暂无数据`
+  for other plans; for Pro or Pro Lite, hide the entire five-hour section in
+  the macOS popover and close the empty space. Never synthesize a five-hour
+  quota. If an official five-hour window is present, show it regardless of plan.
+  In the macOS popover, use the same visual
   hierarchy for both windows: title at upper left, large remaining percentage
   at upper right, progress bar, used percentage at lower left, countdown at
   lower right, and reset time beneath. Separate the two blocks with whitespace

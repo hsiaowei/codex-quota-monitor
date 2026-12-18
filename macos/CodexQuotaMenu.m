@@ -28,6 +28,14 @@ static NSError *QuotaError(NSString *message) {
                            userInfo:@{NSLocalizedDescriptionKey: message}];
 }
 
+static BOOL CQMIsProPlan(NSString *plan) {
+    if (![plan isKindOfClass:NSString.class]) return NO;
+    NSString *normalized = [[[plan lowercaseString]
+        componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" _-"]]
+        componentsJoinedByString:@""];
+    return [normalized isEqualToString:@"pro"] || [normalized isEqualToString:@"prolite"];
+}
+
 static NSString *QuotaCodexHome(void) {
     NSString *codexHome = NSProcessInfo.processInfo.environment[@"CODEX_HOME"];
     return codexHome.length > 0 ? [codexHome stringByExpandingTildeInPath]
@@ -1049,6 +1057,9 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     NSTextField *_fiveHourUsedLabel;
     NSTextField *_fiveHourCountdownLabel;
     NSTextField *_fiveHourMetaLabel;
+    NSBox *_fiveHourDivider;
+    NSArray<NSView *> *_upperSectionViews;
+    BOOL _fiveHourSectionCollapsed;
     NSTextField *_resetLabel;
     NSView *_subscriptionCard;
     NSTextField *_subscriptionLabel;
@@ -1154,6 +1165,7 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     NSBox *quotaDivider = [[NSBox alloc] initWithFrame:NSMakeRect(20, 190 + upperOffset, 320, 1)];
     quotaDivider.boxType = NSBoxSeparator;
     [self.view addSubview:quotaDivider];
+    _upperSectionViews = [self.view.subviews copy];
 
     _fiveHourWindowLabel = [self label:@"5 小时额度" size:14 weight:NSFontWeightSemibold color:QuotaText()];
     _fiveHourWindowLabel.frame = NSMakeRect(20, 153 + upperOffset, 220, 24);
@@ -1180,9 +1192,9 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     _fiveHourMetaLabel.frame = NSMakeRect(20, 82 + upperOffset, 320, 18);
     [self.view addSubview:_fiveHourMetaLabel];
 
-    NSBox *divider = [[NSBox alloc] initWithFrame:NSMakeRect(20, 66 + upperOffset, 320, 1)];
-    divider.boxType = NSBoxSeparator;
-    [self.view addSubview:divider];
+    _fiveHourDivider = [[NSBox alloc] initWithFrame:NSMakeRect(20, 66 + upperOffset, 320, 1)];
+    _fiveHourDivider.boxType = NSBoxSeparator;
+    [self.view addSubview:_fiveHourDivider];
 
     _subscriptionCard = [[NSView alloc] initWithFrame:NSMakeRect(20, 73, 320, 50)];
     _subscriptionCard.wantsLayer = YES;
@@ -1219,7 +1231,24 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     _updatedLabel.frame = NSMakeRect(20, 15, 320, 16);
     [self.view addSubview:_updatedLabel];
 
+    self.preferredContentSize = self.view.frame.size;
     [NSTimer scheduledTimerWithTimeInterval:30 target:self selector:@selector(updateCountdown:) userInfo:nil repeats:YES];
+}
+
+- (void)setFiveHourSectionCollapsed:(BOOL)collapsed {
+    if (_fiveHourSectionCollapsed == collapsed) return;
+    CGFloat delta = collapsed ? -124 : 124;
+    for (NSView *view in _upperSectionViews) {
+        NSRect frame = view.frame;
+        frame.origin.y += delta;
+        view.frame = frame;
+    }
+    NSRect frame = self.view.frame;
+    frame.size.height = collapsed ? 416 : 540;
+    self.view.frame = frame;
+    self.preferredContentSize = frame.size;
+    _fiveHourDivider.hidden = collapsed;
+    _fiveHourSectionCollapsed = collapsed;
 }
 
 - (NSString *)formatNumber:(double)value {
@@ -1338,13 +1367,17 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     _progress.value = remaining;
     _usedLabel.stringValue = [NSString stringWithFormat:@"已用 %@%%", [self formatNumber:used]];
     BOOL mainIsFiveHour = [snapshot[@"mainWindowDuration"] integerValue] == 300;
-    _fiveHourWindowLabel.hidden = mainIsFiveHour;
-    _fiveHourPercentLabel.hidden = mainIsFiveHour;
-    _fiveHourProgress.hidden = mainIsFiveHour;
-    _fiveHourUsedLabel.hidden = mainIsFiveHour;
-    _fiveHourCountdownLabel.hidden = mainIsFiveHour;
-    _fiveHourMetaLabel.hidden = mainIsFiveHour;
     NSDictionary *fiveHour = snapshot[@"fiveHourWindow"];
+    BOOL hideMissingProFiveHour = CQMIsProPlan(snapshot[@"plan"]) &&
+        ![fiveHour isKindOfClass:NSDictionary.class] && !mainIsFiveHour;
+    [self setFiveHourSectionCollapsed:hideMissingProFiveHour];
+    BOOL hideSeparateFiveHour = mainIsFiveHour || hideMissingProFiveHour;
+    _fiveHourWindowLabel.hidden = hideSeparateFiveHour;
+    _fiveHourPercentLabel.hidden = hideSeparateFiveHour;
+    _fiveHourProgress.hidden = hideSeparateFiveHour;
+    _fiveHourUsedLabel.hidden = hideSeparateFiveHour;
+    _fiveHourCountdownLabel.hidden = hideSeparateFiveHour;
+    _fiveHourMetaLabel.hidden = hideSeparateFiveHour;
     NSNumber *fiveHourRemaining = [fiveHour isKindOfClass:NSDictionary.class] ? fiveHour[@"remaining"] : nil;
     NSNumber *fiveHourUsed = [fiveHour isKindOfClass:NSDictionary.class] ? fiveHour[@"used"] : nil;
     if ([fiveHourRemaining isKindOfClass:NSNumber.class] && [fiveHourUsed isKindOfClass:NSNumber.class]) {
@@ -1591,6 +1624,7 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
             strongSelf->_loading = NO;
             if (snapshot) {
                 [strongSelf->_controller showSnapshot:snapshot];
+                strongSelf->_popover.contentSize = strongSelf->_controller.preferredContentSize;
                 strongSelf->_latestSnapshot = snapshot;
                 strongSelf->_statusItem.button.title = QuotaStatusTitle(snapshot);
                 [strongSelf runQuotaKeepaliveForSnapshot:snapshot];

@@ -108,7 +108,7 @@ class QuotaTests(unittest.TestCase):
             text=True,
         )
         self.assertIn("codex-quota-monitor v0.9.1", result.stdout)
-        self.assertIn("CodexQuotaMenu v0.9.1 (build 23)", result.stdout)
+        self.assertIn("CodexQuotaMenu v0.9.1 (build 24)", result.stdout)
 
     def test_codex_use_help_lists_version_command(self):
         result = subprocess.run(
