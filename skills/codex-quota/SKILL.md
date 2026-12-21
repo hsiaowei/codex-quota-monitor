@@ -45,8 +45,12 @@ scoped approval because it opens a local GUI and reads local Codex account
 state. Tell the user to click the quota percentages in the menu bar to expand or
 collapse the quota panel. When both official windows exist, the status item uses
 the compact form `5h 82% · 周 94%`; when only one exists, show only that window.
-The panel opens below the item, refreshes
-automatically every five minutes, and has manual refresh and quit buttons.
+The panel opens below the item, refreshes automatically every five minutes,
+and has manual refresh and quit buttons. Startup, manual and scheduled refreshes
+share the menu app's persistent app-server process with rate-limit notifications.
+If that process exits or stops responding, the app reconnects automatically.
+On a failed refresh, retain the last successful in-memory display, mark it
+`上次数据`, and skip keepalive. With no prior snapshot, show `读取失败`.
 When the bundled `SessionStart` hook has been reviewed and trusted, it starts
 the menu bar app asynchronously for local macOS sessions whose start source is
 `startup` or `resume`. It must first check for an existing `CodexQuotaMenu`
@@ -180,8 +184,11 @@ command prints both the plugin version and the native menu bar app version/build
 - Treat `usedPercent` as authoritative. Remaining percentage is `100-usedPercent`.
 - Treat an official 300-minute window as the `5 小时额度`. Display its used
   and remaining percentages, reset time, and countdown separately from the
-  10,080-minute weekly window. If the API does not return it, display `暂无数据`;
-  never synthesize a five-hour quota. In the macOS popover, use the same visual
+  10,080-minute weekly window. If a successful refresh has no five-hour window,
+  hide the entire section and close the gap in the macOS popover for Pro and
+  Pro Lite. Other plans still show `暂无数据`. Show a real five-hour window for
+  any plan as soon as a refresh or live update provides it. Never synthesize
+  a five-hour quota. In the macOS popover, use the same visual
   hierarchy for both windows: title at upper left, large remaining percentage
   at upper right, progress bar, used percentage at lower left, countdown at
   lower right, and reset time beneath. Separate the two blocks with whitespace

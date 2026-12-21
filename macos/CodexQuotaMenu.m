@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <fcntl.h>
 #import <UserNotifications/UserNotifications.h>
 #import "JWTSubscription.h"
 
@@ -26,6 +27,15 @@ static NSError *QuotaError(NSString *message) {
     return [NSError errorWithDomain:@"CodexQuotaMenu"
                                code:1
                            userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+/** 兼容账号和额度接口中 Pro Lite 套餐名的大小写及分隔符差异。 */
+static BOOL CQMIsProPlan(NSString *plan) {
+    if (![plan isKindOfClass:NSString.class]) return NO;
+    NSString *normalized = [[[plan lowercaseString]
+        componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" _-"]]
+        componentsJoinedByString:@""];
+    return [normalized isEqualToString:@"pro"] || [normalized isEqualToString:@"prolite"];
 }
 
 static NSString *QuotaCodexHome(void) {
@@ -173,6 +183,23 @@ static NSString *QuotaStatusTitle(NSDictionary *snapshot) {
     return @"C …";
 }
 
+/** 合并局部通知，保留未返回的另一窗口和重置时间，同时更新主额度。 */
+static NSDictionary *QuotaSnapshotWithUpdate(NSDictionary *snapshot, NSDictionary *update) {
+    NSMutableDictionary *merged = [snapshot mutableCopy];
+    [merged addEntriesFromDictionary:update];
+    NSInteger duration = [snapshot[@"mainWindowDuration"] integerValue];
+    for (NSString *key in @[@"weeklyWindow", @"fiveHourWindow"]) {
+        if (!update[key]) continue;
+        NSMutableDictionary *window = [snapshot[key] mutableCopy] ?: [NSMutableDictionary dictionary];
+        [window addEntriesFromDictionary:update[key]];
+        merged[key] = window;
+        if (duration == ([key isEqualToString:@"weeklyWindow"] ? 10080 : 300)) {
+            [merged addEntriesFromDictionary:window];
+        }
+    }
+    return merged;
+}
+
 static NSDateFormatter *QuotaDayFormatter(void) {
     NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
     formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
@@ -298,23 +325,10 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
 @end
 
 @interface CodexQuotaClient : NSObject
-- (instancetype)initWithTracker:(QuotaDailyUsageTracker *)tracker;
-- (NSDictionary *)fetch:(NSError **)error;
+- (NSDictionary *)snapshotFromResponses:(NSDictionary *)responses error:(NSError **)error;
 @end
 
-@implementation CodexQuotaClient {
-    QuotaDailyUsageTracker *_tracker;
-}
-
-- (instancetype)initWithTracker:(QuotaDailyUsageTracker *)tracker {
-    self = [super init];
-    if (self) _tracker = tracker;
-    return self;
-}
-
-- (NSString *)codexPath {
-    return QuotaFindCodexPath();
-}
+@implementation CodexQuotaClient
 
 - (NSDictionary *)resultFromMessage:(NSDictionary *)message name:(NSString *)name error:(NSError **)error {
     NSDictionary *serverError = message[@"error"];
@@ -632,92 +646,14 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     return stats;
 }
 
-- (NSDictionary *)fetch:(NSError **)error {
-    NSString *codex = [self codexPath];
-    if (!codex) {
-        if (error) *error = QuotaError(@"找不到 Codex CLI");
-        return nil;
-    }
-
-    NSTask *task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:codex];
-    task.arguments = @[@"app-server"];
-    NSPipe *input = [NSPipe pipe];
-    NSPipe *output = [NSPipe pipe];
-    task.standardInput = input;
-    task.standardOutput = output;
-    task.standardError = [NSFileHandle fileHandleWithNullDevice];
-
-    NSError *launchError = nil;
-    if (![task launchAndReturnError:&launchError]) {
-        if (error) *error = QuotaError([NSString stringWithFormat:@"无法启动额度接口：%@", launchError.localizedDescription]);
-        return nil;
-    }
-
-    NSArray *requests = @[
-        @{@"method": @"initialize", @"id": @0,
-          @"params": @{@"clientInfo": @{@"name": @"codex_quota_menu",
-                                           @"title": @"Codex Quota Menu",
-                                           @"version": @"0.9.1"}}},
-        @{@"method": @"initialized", @"params": @{}},
-        @{@"method": @"account/read", @"id": @1, @"params": @{@"refreshToken": @NO}},
-        @{@"method": @"account/rateLimits/read", @"id": @2},
-        @{@"method": @"account/usage/read", @"id": @3}
-    ];
-
-    @try {
-        for (NSDictionary *request in requests) {
-            NSData *json = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
-            [input.fileHandleForWriting writeData:json];
-            [input.fileHandleForWriting writeData:[NSData dataWithBytes:"\n" length:1]];
-        }
-    } @catch (NSException *exception) {
-        [task terminate];
-        if (error) *error = QuotaError(@"无法发送额度请求");
-        return nil;
-    }
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
-                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        if (task.running) [task terminate];
-    });
-
-    NSMutableData *buffer = [NSMutableData data];
-    NSMutableDictionary<NSNumber *, NSDictionary *> *responses = [NSMutableDictionary dictionary];
-    while (!responses[@1] || !responses[@2] || !responses[@3]) {
-        NSData *chunk = output.fileHandleForReading.availableData;
-        if (chunk.length == 0) break;
-        [buffer appendData:chunk];
-
-        while (buffer.length > 0) {
-            const unsigned char *bytes = buffer.bytes;
-            NSUInteger newline = NSNotFound;
-            for (NSUInteger index = 0; index < buffer.length; index++) {
-                if (bytes[index] == '\n') { newline = index; break; }
-            }
-            if (newline == NSNotFound) break;
-            NSData *line = [buffer subdataWithRange:NSMakeRange(0, newline)];
-            [buffer replaceBytesInRange:NSMakeRange(0, newline + 1) withBytes:NULL length:0];
-            if (line.length == 0) continue;
-            NSDictionary *message = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
-            NSNumber *messageID = [message isKindOfClass:NSDictionary.class] ? message[@"id"] : nil;
-            if ([messageID isKindOfClass:NSNumber.class]) responses[messageID] = message;
-        }
-    }
-    if (task.running) [task terminate];
-
-    if (!responses[@1] || !responses[@2]) {
-        if (error) *error = QuotaError(@"读取额度超时");
-        return nil;
-    }
-
-    NSDictionary *accountResult = [self resultFromMessage:responses[@1] name:@"账号" error:error];
+/** 解析同一次刷新返回的账号、额度和可选用量，连接生命周期由监听器负责。 */
+- (NSDictionary *)snapshotFromResponses:(NSDictionary *)responses error:(NSError **)error {
+    NSDictionary *accountResult = [self resultFromMessage:responses[@"account/read"] name:@"账号" error:error];
     if (!accountResult) return nil;
-    NSDictionary *limitsResult = [self resultFromMessage:responses[@2] name:@"额度" error:error];
+    NSDictionary *limitsResult = [self resultFromMessage:responses[@"account/rateLimits/read"] name:@"额度" error:error];
     if (!limitsResult) return nil;
-    NSDictionary *usageResult = [responses[@3][@"result"] isKindOfClass:NSDictionary.class]
-        ? responses[@3][@"result"]
-        : nil;
+    NSDictionary *usageResult = responses[@"account/usage/read"][@"result"];
+    if (![usageResult isKindOfClass:NSDictionary.class]) usageResult = nil;
     NSDictionary *account = accountResult[@"account"];
     if (![account isKindOfClass:NSDictionary.class]) {
         if (error) *error = QuotaError(@"Codex 尚未登录 ChatGPT");
@@ -822,123 +758,254 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     }
     if ([resetCredits isKindOfClass:NSNumber.class]) snapshot[@"resetCredits"] = resetCredits;
     if (creditsBalance) snapshot[@"creditsBalance"] = creditsBalance;
-    if ([chosen[@"duration"] integerValue] == 10080 && _tracker) {
-        NSDictionary *todayQuota = [_tracker recordWeeklyUsedPercent:used atDate:NSDate.date];
-        snapshot[@"todayWeeklyQuotaUsed"] = todayQuota[@"usedPercent"];
-        snapshot[@"todayQuotaTrackingStartedAt"] = todayQuota[@"trackingStartedAt"];
-    }
     [snapshot addEntriesFromDictionary:[self usageStats:usageResult ?: @{}]];
     return snapshot;
 }
 @end
 
+typedef void (^QuotaRefreshCompletion)(NSDictionary *snapshot, NSError *error);
+
+/** 菜单栏独占一个 app-server，通知和所有刷新共享同一条标准输入输出通道。 */
 @interface CodexQuotaObserver : NSObject
 @property(nonatomic, copy) void (^onUpdate)(NSDictionary *update);
+@property(nonatomic, copy) dispatch_block_t onReconnect;
 - (instancetype)initWithTracker:(QuotaDailyUsageTracker *)tracker;
-- (void)start;
+- (void)refreshWithCompletion:(QuotaRefreshCompletion)completion;
 - (void)stop;
 @end
 
 @implementation CodexQuotaObserver {
     QuotaDailyUsageTracker *_tracker;
+    CodexQuotaClient *_client;
+    // 只有此队列读写进程、请求和额度窗口映射。管道阻塞读取单独执行。
+    dispatch_queue_t _queue;
     NSTask *_task;
+    NSFileHandle *_input;
+    BOOL _stopped;
+    NSUInteger _generation;
+    NSUInteger _nextRequestID;
+    NSMutableDictionary<NSNumber *, NSString *> *_pendingMethods;
+    NSMutableDictionary<NSString *, NSDictionary *> *_responses;
+    QuotaRefreshCompletion _completion;
+    // 收到额度响应后，其他接口仍可能在等待。后到的通知必须覆盖较早的快照。
+    NSDictionary *_pendingQuotaUpdate;
     NSString *_weeklyKind;
     NSString *_weeklyLimitId;
     NSString *_fiveHourKind;
     NSString *_fiveHourLimitId;
-    BOOL _shouldRun;
 }
 
+/** 让快照和实时通知共用周用量累计器，按消息顺序更新数据。 */
 - (instancetype)initWithTracker:(QuotaDailyUsageTracker *)tracker {
     self = [super init];
-    if (self) _tracker = tracker;
+    if (self) {
+        _tracker = tracker;
+        _client = [CodexQuotaClient new];
+        _queue = dispatch_queue_create("com.local.codex-quota-menu.session", DISPATCH_QUEUE_SERIAL);
+    }
     return self;
 }
 
-- (NSString *)codexPath {
-    return QuotaFindCodexPath();
-}
+/** 首次握手计入刷新总时限，避免服务无响应时界面一直等待。 */
+- (NSTimeInterval)requestTimeout { return 20; }
 
-- (void)send:(NSDictionary *)payload toHandle:(NSFileHandle *)handle {
-    NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-    if (!json) return;
-    @try {
-        [handle writeData:json];
-        [handle writeData:[NSData dataWithBytes:"\n" length:1]];
-    } @catch (__unused NSException *exception) {
-    }
-}
+/** 进程异常退出时稍后重连，避免启动失败时循环拉起 CLI。 */
+- (NSTimeInterval)reconnectDelay { return 10; }
 
-- (void)recordWindow:(NSDictionary *)window weekly:(BOOL)isWeekly {
-    NSNumber *used = window[@"usedPercent"];
-    if (![used isKindOfClass:NSNumber.class]) return;
-    double normalizedUsed = MAX(0, MIN(100, used.doubleValue));
-    NSMutableDictionary *update = [NSMutableDictionary dictionary];
-    if (isWeekly) {
-        NSDictionary *tracking = [_tracker recordWeeklyUsedPercent:normalizedUsed atDate:NSDate.date];
-        update[@"currentUsed"] = @(normalizedUsed);
-        update[@"todayWeeklyQuotaUsed"] = tracking[@"usedPercent"];
-        update[@"todayQuotaTrackingStartedAt"] = tracking[@"trackingStartedAt"];
-        if ([window[@"resetsAt"] isKindOfClass:NSNumber.class]) update[@"resetsAt"] = window[@"resetsAt"];
-    } else {
-        NSMutableDictionary *fiveHour = [@{
-            @"used": @(normalizedUsed),
-            @"remaining": @(100 - normalizedUsed)
-        } mutableCopy];
-        if ([window[@"resetsAt"] isKindOfClass:NSNumber.class]) fiveHour[@"resetsAt"] = window[@"resetsAt"];
-        update[@"fiveHourWindow"] = fiveHour;
-    }
+/** 每批请求只回调一次，超时后清除编号映射以忽略晚到的响应。 */
+- (void)finishRefreshWithError:(NSError *)error {
+    QuotaRefreshCompletion completion = _completion;
+    if (!completion) return;
+    NSDictionary *snapshot = error ? nil : [_client snapshotFromResponses:_responses error:&error];
+    if (snapshot && _pendingQuotaUpdate) snapshot = QuotaSnapshotWithUpdate(snapshot, _pendingQuotaUpdate);
+    _pendingQuotaUpdate = nil;
+    _completion = nil;
+    _pendingMethods = nil;
+    _responses = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.onUpdate) self.onUpdate(update);
+        completion(snapshot, error);
     });
 }
 
-- (void)handleMessage:(NSDictionary *)message {
-    NSDictionary *limits = nil;
-    if ([message[@"id"] integerValue] == 101 && [message[@"result"] isKindOfClass:NSDictionary.class]) {
-        limits = message[@"result"];
-    } else if ([message[@"method"] isEqual:@"account/rateLimits/updated"]) {
-        NSDictionary *params = message[@"params"];
-        limits = [params isKindOfClass:NSDictionary.class] ? params[@"rateLimits"] : nil;
-    }
-    if (![limits isKindOfClass:NSDictionary.class]) return;
+/** 断开的会话不能继续接收旧消息。手动刷新先于定时重连时，以新会话为准。 */
+- (void)disconnectWithError:(NSError *)error {
+    NSTask *task = _task;
+    _task = nil;
+    [_input closeAndReturnError:nil];
+    _input = nil;
+    if (task.running) [task terminate];
+    _weeklyKind = _weeklyLimitId = _fiveHourKind = _fiveHourLimitId = nil;
+    [self finishRefreshWithError:error];
+    if (_stopped) return;
+    NSUInteger generation = _generation;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(self.reconnectDelay * NSEC_PER_SEC)), _queue, ^{
+        if (self->_stopped || self->_task || self->_generation != generation) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.onReconnect) self.onReconnect();
+        });
+    });
+}
 
+/** 在串行队列内写入一条完整 JSON 消息，通知无需等待服务端应答。 */
+- (BOOL)sendMethod:(NSString *)method params:(NSDictionary *)params expectsReply:(BOOL)expectsReply {
+    NSMutableDictionary *payload = [@{@"method": method} mutableCopy];
+    if (params) payload[@"params"] = params;
+    if (expectsReply) {
+        NSNumber *requestID = @(++_nextRequestID);
+        payload[@"id"] = requestID;
+        _pendingMethods[requestID] = method;
+    }
+    NSMutableData *line = [[NSJSONSerialization dataWithJSONObject:payload options:0 error:nil] mutableCopy];
+    [line appendBytes:"\n" length:1];
+    if (!line || ![_input writeData:line error:nil]) {
+        [self disconnectWithError:QuotaError(@"无法发送额度请求")];
+        return NO;
+    }
+    return YES;
+}
+
+/** 同一轮的三个请求可乱序返回，只有账号和额度是必需项。 */
+- (void)sendRefreshRequests {
+    if (![self sendMethod:@"account/read" params:@{@"refreshToken": @NO} expectsReply:YES]) return;
+    if (![self sendMethod:@"account/rateLimits/read" params:nil expectsReply:YES]) return;
+    [self sendMethod:@"account/usage/read" params:nil expectsReply:YES];
+}
+
+/** 按管道中的到达顺序记录用量，避免较慢的账号请求导致周用量倒退或重复累计。 */
+- (void)recordWindow:(NSDictionary *)window weekly:(BOOL)isWeekly notify:(BOOL)notify {
+    NSNumber *used = window[@"usedPercent"];
+    if (![used isKindOfClass:NSNumber.class]) return;
+    double normalizedUsed = MAX(0, MIN(100, used.doubleValue));
+    NSMutableDictionary *values = [@{@"used": @(normalizedUsed), @"remaining": @(100 - normalizedUsed)} mutableCopy];
+    if ([window[@"resetsAt"] isKindOfClass:NSNumber.class]) values[@"resetsAt"] = window[@"resetsAt"];
+    NSMutableDictionary *update = [NSMutableDictionary dictionary];
+    update[isWeekly ? @"weeklyWindow" : @"fiveHourWindow"] = values;
+    if (isWeekly) {
+        NSDictionary *tracking = [_tracker recordWeeklyUsedPercent:normalizedUsed atDate:NSDate.date];
+        update[@"todayWeeklyQuotaUsed"] = tracking[@"usedPercent"];
+        update[@"todayQuotaTrackingStartedAt"] = tracking[@"trackingStartedAt"];
+    }
+    if (_pendingQuotaUpdate) _pendingQuotaUpdate = QuotaSnapshotWithUpdate(_pendingQuotaUpdate, update);
+    if (notify) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.onUpdate) self.onUpdate(update);
+        });
+    }
+}
+
+/** 完整响应重置窗口映射，稀疏通知依据先前确认的 Codex 窗口类型补全。 */
+- (void)handleLimits:(NSDictionary *)limits notification:(BOOL)notification {
+    if (![limits isKindOfClass:NSDictionary.class]) return;
     NSDictionary *weekly = QuotaWindowFromLimits(limits, 10080);
     NSDictionary *fiveHour = QuotaWindowFromLimits(limits, 300);
+    if (!notification) {
+        _weeklyKind = _weeklyLimitId = _fiveHourKind = _fiveHourLimitId = nil;
+        _pendingQuotaUpdate = @{};
+    }
     BOOL recordedWindow = NO;
     if (weekly) {
         _weeklyKind = weekly[@"kind"];
         _weeklyLimitId = weekly[@"limitId"];
-        [self recordWindow:weekly weekly:YES];
+        [self recordWindow:weekly weekly:YES notify:notification];
         recordedWindow = YES;
     }
     if (fiveHour) {
         _fiveHourKind = fiveHour[@"kind"];
         _fiveHourLimitId = fiveHour[@"limitId"];
-        [self recordWindow:fiveHour weekly:NO];
+        [self recordWindow:fiveHour weekly:NO notify:notification];
         recordedWindow = YES;
     }
-    if (recordedWindow) return;
+    if (!notification || recordedWindow) return;
 
     NSString *limitId = [limits[@"limitId"] isKindOfClass:NSString.class] ? limits[@"limitId"] : nil;
     BOOL isCodexUpdate = QuotaLimitIDIsCodex(limitId);
     BOOL isUnidentifiedCodexUpdate = limitId.length == 0 && QuotaLimitIDIsCodex(_weeklyLimitId);
     if (_weeklyKind.length > 0 && (isCodexUpdate || isUnidentifiedCodexUpdate)) {
         NSDictionary *sparseWeekly = limits[_weeklyKind];
-        if ([sparseWeekly isKindOfClass:NSDictionary.class]) [self recordWindow:sparseWeekly weekly:YES];
+        if ([sparseWeekly isKindOfClass:NSDictionary.class]) [self recordWindow:sparseWeekly weekly:YES notify:YES];
     }
     isUnidentifiedCodexUpdate = limitId.length == 0 && QuotaLimitIDIsCodex(_fiveHourLimitId);
     if (_fiveHourKind.length > 0 && (isCodexUpdate || isUnidentifiedCodexUpdate)) {
         NSDictionary *sparseFiveHour = limits[_fiveHourKind];
-        if ([sparseFiveHour isKindOfClass:NSDictionary.class]) [self recordWindow:sparseFiveHour weekly:NO];
+        if ([sparseFiveHour isKindOfClass:NSDictionary.class]) [self recordWindow:sparseFiveHour weekly:NO notify:YES];
     }
 }
 
-- (void)start {
-    if (_task.running) return;
-    NSString *codex = [self codexPath];
-    if (!codex) return;
-    _shouldRun = YES;
+/** 通知独立分发，服务端请求、重复包和过期响应都不能占用当前批次的编号。 */
+- (void)handleMessage:(NSDictionary *)message {
+    if (message[@"method"]) {
+        if ([message[@"method"] isEqual:@"account/rateLimits/updated"]) {
+            NSDictionary *params = message[@"params"];
+            if ([params isKindOfClass:NSDictionary.class]) {
+                [self handleLimits:params[@"rateLimits"] notification:YES];
+            }
+        }
+        return;
+    }
+    NSNumber *requestID = message[@"id"];
+    if (![requestID isKindOfClass:NSNumber.class]) return;
+    NSString *method = _pendingMethods[requestID];
+    if (!method) return;
+    [_pendingMethods removeObjectForKey:requestID];
+    if ([method isEqualToString:@"initialize"]) {
+        if (message[@"error"] || ![message[@"result"] isKindOfClass:NSDictionary.class]) {
+            [self disconnectWithError:QuotaError(@"额度接口初始化失败")];
+            return;
+        }
+        if ([self sendMethod:@"initialized" params:@{} expectsReply:NO]) [self sendRefreshRequests];
+        return;
+    }
+    _responses[method] = message;
+    if ([method isEqualToString:@"account/rateLimits/read"]) {
+        [self handleLimits:message[@"result"] notification:NO];
+    }
+    if (!_pendingMethods.count) [self finishRefreshWithError:nil];
+}
+
+/** 每个进程只有一个读取循环，按换行符拼接分片，旧进程退出不会关闭新连接。 */
+- (void)readOutput:(NSFileHandle *)output fromTask:(NSTask *)task {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSMutableData *buffer = [NSMutableData data];
+        for (;;) {
+            @autoreleasepool {
+                // 常驻进程不会在每条响应后关闭 stdout，收到可用字节就立即解析。
+                NSData *chunk = nil;
+                @try {
+                    chunk = output.availableData;
+                } @catch (NSException *exception) {
+                    break;
+                }
+                if (!chunk.length) break;
+                const unsigned char *bytes = chunk.bytes;
+                NSUInteger start = 0;
+                for (NSUInteger i = 0; i < chunk.length; i++) {
+                    if (bytes[i] != '\n') continue;
+                    [buffer appendBytes:bytes + start length:i - start];
+                    start = i + 1;
+                    NSDictionary *message = buffer.length
+                        ? [NSJSONSerialization JSONObjectWithData:buffer options:0 error:nil] : nil;
+                    [buffer setLength:0];
+                    if (![message isKindOfClass:NSDictionary.class]) continue;
+                    dispatch_async(self->_queue, ^{
+                        if (self->_task == task) [self handleMessage:message];
+                    });
+                }
+                [buffer appendBytes:bytes + start length:chunk.length - start];
+            }
+        }
+        dispatch_async(self->_queue, ^{
+            if (self->_task == task) [self disconnectWithError:QuotaError(@"额度接口已断开")];
+        });
+    });
+}
+
+/** 只在首次刷新或断线恢复时创建进程，等待 initialize 成功后再发业务请求。 */
+- (void)startSession {
+    NSString *codex = QuotaFindCodexPath();
+    if (!codex) {
+        [self disconnectWithError:QuotaError(@"找不到 Codex CLI")];
+        return;
+    }
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:codex];
     task.arguments = @[@"app-server"];
@@ -947,55 +1014,58 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     task.standardInput = input;
     task.standardOutput = output;
     task.standardError = [NSFileHandle fileHandleWithNullDevice];
-    if (![task launchAndReturnError:nil]) return;
+    NSError *launchError = nil;
+    if (![task launchAndReturnError:&launchError]) {
+        [self disconnectWithError:QuotaError([NSString stringWithFormat:@"无法启动额度接口：%@", launchError.localizedDescription])];
+        return;
+    }
     _task = task;
-    [self send:@{@"method": @"initialize", @"id": @100,
-                 @"params": @{@"clientInfo": @{@"name": @"codex_quota_observer",
-                                                   @"title": @"Codex Quota Observer",
-                                                   @"version": @"0.9.1"}}}
-          toHandle:input.fileHandleForWriting];
-    [self send:@{@"method": @"initialized", @"params": @{}} toHandle:input.fileHandleForWriting];
-    [self send:@{@"method": @"account/rateLimits/read", @"id": @101} toHandle:input.fileHandleForWriting];
+    _input = input.fileHandleForWriting;
+    // 子进程可能在写入之间退出，管道断开应走重连逻辑，不能终止菜单栏。
+    fcntl(_input.fileDescriptor, F_SETNOSIGPIPE, 1);
+    [self readOutput:output.fileHandleForReading fromTask:task];
+    [self sendMethod:@"initialize"
+              params:@{@"clientInfo": @{@"name": @"codex_quota_menu",
+                                        @"title": @"Codex Quota Menu", @"version": @"0.9.1"}}
+        expectsReply:YES];
+}
 
-    __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSMutableData *buffer = [NSMutableData data];
-        while (task.running) {
-            NSData *chunk = output.fileHandleForReading.availableData;
-            if (chunk.length == 0) break;
-            [buffer appendData:chunk];
-            while (buffer.length > 0) {
-                const unsigned char *bytes = buffer.bytes;
-                NSUInteger newline = NSNotFound;
-                for (NSUInteger index = 0; index < buffer.length; index++) {
-                    if (bytes[index] == '\n') { newline = index; break; }
-                }
-                if (newline == NSNotFound) break;
-                NSData *line = [buffer subdataWithRange:NSMakeRange(0, newline)];
-                [buffer replaceBytesInRange:NSMakeRange(0, newline + 1) withBytes:NULL length:0];
-                NSDictionary *message = line.length > 0
-                    ? [NSJSONSerialization JSONObjectWithData:line options:0 error:nil]
-                    : nil;
-                if ([message isKindOfClass:NSDictionary.class]) [weakSelf handleMessage:message];
-            }
+/** 启动、手动刷新和定时刷新共用进程，仅完全无响应时重建通道。 */
+- (void)refreshWithCompletion:(QuotaRefreshCompletion)completion {
+    dispatch_async(_queue, ^{
+        if (self->_stopped || self->_completion) {
+            NSError *error = QuotaError(self->_stopped ? @"额度监听已停止" : @"正在读取额度");
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, error); });
+            return;
         }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            typeof(self) strongSelf = weakSelf;
-            if (!strongSelf || strongSelf->_task != task) return;
-            strongSelf->_task = nil;
-            if (strongSelf->_shouldRun) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-                    if (strongSelf->_shouldRun) [strongSelf start];
-                });
+        NSUInteger generation = ++self->_generation;
+        self->_completion = [completion copy];
+        self->_responses = [NSMutableDictionary dictionary];
+        self->_pendingMethods = [NSMutableDictionary dictionary];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(self.requestTimeout * NSEC_PER_SEC)), self->_queue, ^{
+            if (!self->_completion || self->_generation != generation) return;
+            if (!self->_responses.count) {
+                [self disconnectWithError:QuotaError(@"读取额度超时")];
+            } else if (!self->_responses[@"account/read"] || !self->_responses[@"account/rateLimits/read"]) {
+                [self finishRefreshWithError:QuotaError(@"读取额度超时")];
+            } else {
+                // 只有用量未返回时复用原来的官方历史缓存逻辑。
+                [self finishRefreshWithError:nil];
             }
         });
+        if (self->_task) [self sendRefreshRequests];
+        else [self startSession];
     });
 }
 
+/** 退出时停止重连并关闭自建子进程，避免影响桌面端的 app-server。 */
 - (void)stop {
-    _shouldRun = NO;
-    if (_task.running) [_task terminate];
-    _task = nil;
+    dispatch_sync(_queue, ^{
+        self->_stopped = YES;
+        [self disconnectWithError:QuotaError(@"额度监听已停止")];
+    });
+    self.onReconnect = nil;
+    self.onUpdate = nil;
 }
 @end
 
@@ -1049,6 +1119,9 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     NSTextField *_fiveHourUsedLabel;
     NSTextField *_fiveHourCountdownLabel;
     NSTextField *_fiveHourMetaLabel;
+    NSBox *_fiveHourDivider;
+    NSSize _expandedSize;
+    CGFloat _fiveHourSectionHeight;
     NSTextField *_resetLabel;
     NSView *_subscriptionCard;
     NSTextField *_subscriptionLabel;
@@ -1056,6 +1129,7 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     NSTextField *_creditsLabel;
     NSTextField *_updatedLabel;
     NSDictionary *_snapshot;
+    NSError *_lastRefreshError;
     NSString *_cacheTimestamp;
 }
 
@@ -1155,6 +1229,11 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     quotaDivider.boxType = NSBoxSeparator;
     [self.view addSubview:quotaDivider];
 
+    // 弹窗高度变化时，上方内容贴顶，底部订阅卡片和重置券保持原位。
+    for (NSView *view in self.view.subviews) {
+        view.autoresizingMask = NSViewMinYMargin;
+    }
+
     _fiveHourWindowLabel = [self label:@"5 小时额度" size:14 weight:NSFontWeightSemibold color:QuotaText()];
     _fiveHourWindowLabel.frame = NSMakeRect(20, 153 + upperOffset, 220, 24);
     [self.view addSubview:_fiveHourWindowLabel];
@@ -1180,9 +1259,10 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     _fiveHourMetaLabel.frame = NSMakeRect(20, 82 + upperOffset, 320, 18);
     [self.view addSubview:_fiveHourMetaLabel];
 
-    NSBox *divider = [[NSBox alloc] initWithFrame:NSMakeRect(20, 66 + upperOffset, 320, 1)];
-    divider.boxType = NSBoxSeparator;
-    [self.view addSubview:divider];
+    _fiveHourDivider = [[NSBox alloc] initWithFrame:NSMakeRect(20, 66 + upperOffset, 320, 1)];
+    _fiveHourDivider.boxType = NSBoxSeparator;
+    [self.view addSubview:_fiveHourDivider];
+    _fiveHourSectionHeight = NSMinY(quotaDivider.frame) - NSMinY(_fiveHourDivider.frame);
 
     _subscriptionCard = [[NSView alloc] initWithFrame:NSMakeRect(20, 73, 320, 50)];
     _subscriptionCard.wantsLayer = YES;
@@ -1219,7 +1299,19 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     _updatedLabel.frame = NSMakeRect(20, 15, 320, 16);
     [self.view addSubview:_updatedLabel];
 
+    _expandedSize = self.view.frame.size;
+    self.preferredContentSize = _expandedSize;
     [NSTimer scheduledTimerWithTimeInterval:30 target:self selector:@selector(updateCountdown:) userInfo:nil repeats:YES];
+}
+
+/** 按两条分隔线的间距收起或恢复区块，反复刷新时始终以完整尺寸为准。 */
+- (void)setFiveHourSectionCollapsed:(BOOL)collapsed {
+    if (_fiveHourDivider.hidden == collapsed) return;
+    _fiveHourDivider.hidden = collapsed;
+    NSSize size = _expandedSize;
+    if (collapsed) size.height -= _fiveHourSectionHeight;
+    [self.view setFrameSize:size];
+    self.preferredContentSize = size;
 }
 
 - (NSString *)formatNumber:(double)value {
@@ -1280,7 +1372,10 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     _stateLabel.textColor = NSColor.systemOrangeColor;
 }
 
+/** 完整刷新成功后清除旧错误，局部通知单独保留此前的失败标记。 */
 - (void)showSnapshot:(NSDictionary *)snapshot {
+    _lastRefreshError = nil;
+    _stateLabel.toolTip = nil;
     _snapshot = snapshot;
     _accountLabel.stringValue = [NSString stringWithFormat:@"%@ · %@", snapshot[@"account"], snapshot[@"plan"]];
     _stateLabel.stringValue = @"实时";
@@ -1338,13 +1433,18 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     _progress.value = remaining;
     _usedLabel.stringValue = [NSString stringWithFormat:@"已用 %@%%", [self formatNumber:used]];
     BOOL mainIsFiveHour = [snapshot[@"mainWindowDuration"] integerValue] == 300;
-    _fiveHourWindowLabel.hidden = mainIsFiveHour;
-    _fiveHourPercentLabel.hidden = mainIsFiveHour;
-    _fiveHourProgress.hidden = mainIsFiveHour;
-    _fiveHourUsedLabel.hidden = mainIsFiveHour;
-    _fiveHourCountdownLabel.hidden = mainIsFiveHour;
-    _fiveHourMetaLabel.hidden = mainIsFiveHour;
     NSDictionary *fiveHour = snapshot[@"fiveHourWindow"];
+    // Pro 仅在缺少官方窗口时收起，实时通知补回窗口后应恢复显示。
+    BOOL hideMissingProFiveHour = CQMIsProPlan(snapshot[@"plan"]) &&
+        ![fiveHour isKindOfClass:NSDictionary.class] && !mainIsFiveHour;
+    [self setFiveHourSectionCollapsed:hideMissingProFiveHour];
+    BOOL hideSeparateFiveHour = mainIsFiveHour || hideMissingProFiveHour;
+    _fiveHourWindowLabel.hidden = hideSeparateFiveHour;
+    _fiveHourPercentLabel.hidden = hideSeparateFiveHour;
+    _fiveHourProgress.hidden = hideSeparateFiveHour;
+    _fiveHourUsedLabel.hidden = hideSeparateFiveHour;
+    _fiveHourCountdownLabel.hidden = hideSeparateFiveHour;
+    _fiveHourMetaLabel.hidden = hideSeparateFiveHour;
     NSNumber *fiveHourRemaining = [fiveHour isKindOfClass:NSDictionary.class] ? fiveHour[@"remaining"] : nil;
     NSNumber *fiveHourUsed = [fiveHour isKindOfClass:NSDictionary.class] ? fiveHour[@"used"] : nil;
     if ([fiveHourRemaining isKindOfClass:NSNumber.class] && [fiveHourUsed isKindOfClass:NSNumber.class]) {
@@ -1425,23 +1525,23 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     [self updateCountdown:nil];
 }
 
+/** 部分窗口通知不能将未成功刷新的账号和历史数据标为实时。 */
 - (void)updateQuotaObservation:(NSDictionary *)update {
     if (!_snapshot) return;
-    NSMutableDictionary *merged = [_snapshot mutableCopy];
-    [merged addEntriesFromDictionary:update];
-    NSNumber *currentUsed = update[@"currentUsed"];
-    if ([currentUsed isKindOfClass:NSNumber.class]) {
-        merged[@"used"] = currentUsed;
-        merged[@"remaining"] = @(100 - MAX(0, MIN(100, currentUsed.doubleValue)));
-    }
-    merged[@"fetchedAt"] = NSDate.date;
+    NSError *refreshError = _lastRefreshError;
+    NSMutableDictionary *merged = [QuotaSnapshotWithUpdate(_snapshot, update) mutableCopy];
+    if (!refreshError) merged[@"fetchedAt"] = NSDate.date;
     [self showSnapshot:merged];
+    if (refreshError) [self showError:refreshError];
 }
 
+/** 同一次运行中保留上次成功的面板，只在首次读取失败时使用账号行显示错误。 */
 - (void)showError:(NSError *)error {
-    _stateLabel.stringValue = @"读取失败";
-    _stateLabel.textColor = QuotaRed();
-    _accountLabel.stringValue = error.localizedDescription;
+    _lastRefreshError = error;
+    _stateLabel.stringValue = _snapshot ? @"上次数据" : @"读取失败";
+    _stateLabel.textColor = _snapshot ? QuotaYellow() : QuotaRed();
+    _stateLabel.toolTip = error.localizedDescription;
+    if (!_snapshot) _accountLabel.stringValue = error.localizedDescription;
 }
 
 - (void)cacheInfoClicked:(id)sender {
@@ -1490,42 +1590,23 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     NSStatusItem *_statusItem;
     NSPopover *_popover;
     QuotaViewController *_controller;
-    CodexQuotaClient *_client;
-    QuotaDailyUsageTracker *_tracker;
     CodexQuotaObserver *_observer;
     NSMutableSet<NSTask *> *_keepaliveTasks;
     NSDictionary *_latestSnapshot;
     BOOL _loading;
 }
 
+/** 状态栏与弹窗按相同规则合并实时通知。 */
 - (void)applyObservationToStatusItem:(NSDictionary *)update {
     if (!_latestSnapshot || ![update isKindOfClass:NSDictionary.class]) return;
-    NSMutableDictionary *merged = [_latestSnapshot mutableCopy];
-    [merged addEntriesFromDictionary:update];
-    NSNumber *currentUsed = update[@"currentUsed"];
-    if ([currentUsed isKindOfClass:NSNumber.class]) {
-        double normalizedUsed = MAX(0, MIN(100, currentUsed.doubleValue));
-        if ([merged[@"mainWindowDuration"] integerValue] == 10080) {
-            merged[@"used"] = @(normalizedUsed);
-            merged[@"remaining"] = @(100 - normalizedUsed);
-        }
-        NSMutableDictionary *weekly = [merged[@"weeklyWindow"] isKindOfClass:NSDictionary.class]
-            ? [merged[@"weeklyWindow"] mutableCopy]
-            : [NSMutableDictionary dictionary];
-        weekly[@"used"] = @(normalizedUsed);
-        weekly[@"remaining"] = @(100 - normalizedUsed);
-        if ([update[@"resetsAt"] isKindOfClass:NSNumber.class]) weekly[@"resetsAt"] = update[@"resetsAt"];
-        merged[@"weeklyWindow"] = weekly;
-    }
-    _latestSnapshot = merged;
-    _statusItem.button.title = QuotaStatusTitle(merged);
+    _latestSnapshot = QuotaSnapshotWithUpdate(_latestSnapshot, update);
+    _statusItem.button.title = QuotaStatusTitle(_latestSnapshot);
 }
 
+/** 首次刷新建立常驻会话，后续由同一监听器处理请求、推送和断线恢复。 */
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    _tracker = [[QuotaDailyUsageTracker alloc] init];
-    _client = [[CodexQuotaClient alloc] initWithTracker:_tracker];
-    _observer = [[CodexQuotaObserver alloc] initWithTracker:_tracker];
+    _observer = [[CodexQuotaObserver alloc] initWithTracker:[QuotaDailyUsageTracker new]];
     _keepaliveTasks = [NSMutableSet set];
     UNUserNotificationCenter.currentNotificationCenter.delegate = self;
     _controller = [[QuotaViewController alloc] init];
@@ -1537,7 +1618,7 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     _statusItem.button.toolTip = @"Codex 实际额度";
 
     _popover = [[NSPopover alloc] init];
-    _popover.contentSize = NSMakeSize(360, 540);
+    _popover.contentSize = _controller.view.frame.size;
     _popover.behavior = NSPopoverBehaviorTransient;
     _popover.animates = YES;
     _popover.contentViewController = _controller;
@@ -1549,9 +1630,11 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) return;
         [strongSelf->_controller updateQuotaObservation:update];
+        if (strongSelf->_loading) [strongSelf->_controller setLoading];
+        strongSelf->_popover.contentSize = strongSelf->_controller.preferredContentSize;
         [strongSelf applyObservationToStatusItem:update];
     };
-    [_observer start];
+    _observer.onReconnect = ^{ [weakSelf refresh]; };
 
     [self refresh];
     [NSTimer scheduledTimerWithTimeInterval:300 target:self selector:@selector(autoRefresh:) userInfo:nil repeats:YES];
@@ -1575,31 +1658,27 @@ static NSDictionary *QuotaWindowFromLimits(NSDictionary *limits, NSInteger targe
     [_popover showRelativeToRect:_statusItem.button.bounds ofView:_statusItem.button preferredEdge:NSMinYEdge];
 }
 
+/** 所有刷新入口共用同一批次保护，失败时保留菜单栏数值且不触发额度维持请求。 */
 - (void)refresh {
     if (_loading) return;
     _loading = YES;
     [_controller setLoading];
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        typeof(self) backgroundSelf = weakSelf;
-        if (!backgroundSelf) return;
-        NSError *error = nil;
-        NSDictionary *snapshot = [backgroundSelf->_client fetch:&error];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            typeof(self) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            strongSelf->_loading = NO;
-            if (snapshot) {
-                [strongSelf->_controller showSnapshot:snapshot];
-                strongSelf->_latestSnapshot = snapshot;
-                strongSelf->_statusItem.button.title = QuotaStatusTitle(snapshot);
-                [strongSelf runQuotaKeepaliveForSnapshot:snapshot];
-            } else {
-                [strongSelf->_controller showError:error ?: QuotaError(@"未知错误")];
-                strongSelf->_statusItem.button.title = @"C !";
-            }
-        });
-    });
+    [_observer refreshWithCompletion:^(NSDictionary *snapshot, NSError *error) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_loading = NO;
+        if (snapshot) {
+            [strongSelf->_controller showSnapshot:snapshot];
+            strongSelf->_popover.contentSize = strongSelf->_controller.preferredContentSize;
+            strongSelf->_latestSnapshot = snapshot;
+            strongSelf->_statusItem.button.title = QuotaStatusTitle(snapshot);
+            [strongSelf runQuotaKeepaliveForSnapshot:snapshot];
+        } else {
+            [strongSelf->_controller showError:error ?: QuotaError(@"未知错误")];
+            if (!strongSelf->_latestSnapshot) strongSelf->_statusItem.button.title = @"C !";
+        }
+    }];
 }
 
 - (void)runQuotaKeepaliveForSnapshot:(NSDictionary *)snapshot {

@@ -126,6 +126,83 @@ class QuotaTests(unittest.TestCase):
         self.assertIn("applyObservationToStatusItem", source)
         self.assertIn('_latestSnapshot = snapshot;', source)
 
+    def test_menu_bar_collapses_only_missing_pro_five_hour_window(self):
+        """用模拟额度检查折叠和恢复，避免启动真实的额度查询。"""
+        source = r'''
+#define main QuotaMenuMain
+#import "CodexQuotaMenu.m"
+#undef main
+
+/** 只构造弹窗视图，覆盖连续刷新、实时补回窗口和切换套餐。 */
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        QuotaViewController *controller = [QuotaViewController new];
+        NSView *view = controller.view;
+        NSTextField *title = [controller valueForKey:@"fiveHourWindowLabel"];
+        NSTextField *percent = [controller valueForKey:@"fiveHourPercentLabel"];
+        NSTextField *account = [controller valueForKey:@"accountLabel"];
+        NSTextField *state = [controller valueForKey:@"stateLabel"];
+        NSTextField *weeklyPercent = [controller valueForKey:@"percentLabel"];
+        NSView *weekly = [controller valueForKey:@"windowLabel"];
+        NSView *card = [controller valueForKey:@"subscriptionCard"];
+        NSRect weeklyFrame = weekly.frame, cardFrame = card.frame;
+        CGFloat fullHeight = NSHeight(view.frame);
+        NSError *timeout = QuotaError(@"workspace routing discovery timed out");
+        [controller showError:timeout];
+        assert([state.stringValue isEqualToString:@"读取失败"]);
+        NSMutableDictionary *snapshot = [@{@"mainWindowDuration": @10080, @"account": @"Test",
+            @"fetchedAt": NSDate.date, @"resetsAt": @1800000000} mutableCopy];
+        for (NSString *plan in @[@"pro", @"Pro Lite", @"pro_lite", @"PRO-LITE"]) {
+            snapshot[@"plan"] = plan;
+            [controller showSnapshot:snapshot];
+            [controller updateQuotaObservation:@{@"weeklyWindow": @{@"used": @20, @"remaining": @80}}];
+            assert(title.hidden && percent.hidden);
+            assert(NSHeight(view.frame) == fullHeight - 124);
+            assert(controller.preferredContentSize.height == NSHeight(view.frame));
+            assert(NSMinY(weekly.frame) == NSMinY(weeklyFrame) - 124);
+            assert(NSEqualRects(card.frame, cardFrame));
+        }
+        NSString *lastAccount = account.stringValue;
+        [controller setLoading];
+        [controller showError:timeout];
+        assert([account.stringValue isEqual:lastAccount] && [weeklyPercent.stringValue isEqual:@"80%"]);
+        assert([state.stringValue isEqual:@"上次数据"] && [state.toolTip isEqual:timeout.localizedDescription]);
+        assert(title.hidden && NSHeight(view.frame) == fullHeight - 124);
+        [controller updateQuotaObservation:@{@"fiveHourWindow":
+            @{@"remaining": @80, @"used": @20, @"resetsAt": @1800000000}}];
+        assert(!title.hidden && [percent.stringValue isEqualToString:@"80%"]);
+        assert([state.stringValue isEqual:@"上次数据"]);
+        assert(NSHeight(view.frame) == fullHeight && NSEqualRects(weekly.frame, weeklyFrame));
+        snapshot[@"plan"] = @"pro";
+        snapshot[@"fiveHourWindow"] = @{@"remaining": @0, @"used": @100, @"resetsAt": @1800000000};
+        [controller showSnapshot:snapshot];
+        assert([state.stringValue isEqual:@"实时"] && !state.toolTip);
+        assert(!title.hidden && [percent.stringValue isEqualToString:@"0%"]);
+        [snapshot removeObjectForKey:@"fiveHourWindow"];
+        [controller showSnapshot:snapshot];
+        snapshot[@"plan"] = @"plus";
+        [controller showSnapshot:snapshot];
+        assert(!title.hidden && [percent.stringValue isEqualToString:@"暂无数据"]);
+        assert(NSHeight(view.frame) == fullHeight && NSEqualRects(weekly.frame, weeklyFrame));
+    }
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            binary = pathlib.Path(directory) / "five-hour-layout-test"
+            result = subprocess.run(
+                [
+                    "xcrun", "clang", "-fobjc-arc", "-framework", "Cocoa",
+                    "-framework", "UserNotifications", "-I", str(MACOS_SOURCE_PATH.parent),
+                    "-x", "objective-c", "-", "-o", str(binary),
+                ],
+                input=source, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_subscription_card_does_not_reuse_reset_credit_expiration(self):
         source = MACOS_SOURCE_PATH.read_text(encoding="utf-8")
         self.assertIn('@"订阅有效期 暂无数据"', source)
